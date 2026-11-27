@@ -101,14 +101,19 @@ class CodecGate(_Gate):
         enc.width, enc.height, enc.pix_fmt = w, h, "yuv420p"
         enc.time_base = Fraction(1, self.fps)
         enc.framerate = Fraction(self.fps, 1)
+        # One thread: frames are tiny, and x264's default picks threads from the CPU count (128 on an
+        # NSCC node), which made encoding ~15x slower and the output depend on the machine.
+        enc.thread_count = 1
         enc.options = {
             "crf": str(self.crf),
             "preset": self.preset,
             "tune": "zerolatency",
+            "threads": "1",
             "x264-params": "bframes=0:ref=1:keyint=100000:min-keyint=1:scenecut=40",
         }
         enc.open()
         dec = av.CodecContext.create("h264", "r")
+        dec.thread_count = 1
         dec.options = {"flags2": "+export_mvs"}
         dec.open()
         self._enc, self._dec = enc, dec
