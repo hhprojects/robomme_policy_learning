@@ -54,6 +54,9 @@ class MME_VLA_Policy:
         self.use_quantiles = use_quantiles
         
         self.reset()
+        if isinstance(self.mem_buffer, MemoryBuffer) and self.mem_buffer.gate is not None:
+            # The gate sends SigLIP 1..16 frames at a time; compile every size now, not mid-episode.
+            logging.info(f"Layer 1 gate: SigLIP warm-up took {self.mem_buffer.warm_up():.0f} s")
         
     
     def _prepare_mem_buffer(self):

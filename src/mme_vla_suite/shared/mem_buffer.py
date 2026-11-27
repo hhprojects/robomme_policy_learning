@@ -1,4 +1,5 @@
 import bisect
+import time
 import jax
 import jax.numpy as jnp
 import einops
@@ -13,6 +14,9 @@ from collections import defaultdict
 
 from openpi.shared import image_tools
 from mme_vla_suite.shared.data_utils import *
+
+
+GATE_MAX_BATCH = 16   # largest SigLIP batch when the Layer 1 gate is on (one request's 16 frames)
 
 
 def create_dict(indices):
@@ -123,17 +127,14 @@ class MemoryBuffer:
         t, v, _, _, _ = images.shape
         assert v == self.num_views
         
-        image_jnp = jnp.array(
-            images.astype(np.float32) / 255.0 * 2.0 - 1.0
-        )
-        image_jnp = einops.rearrange(image_jnp, "t v h w c -> (t v) h w c")
-        image_jnp = image_tools.resize_with_pad(image_jnp, 224, 224)
-        image_jnp = einops.rearrange(image_jnp, "(t v) h w c -> t v h w c", t=t, v=v)
-        output_emb = self.vision_enc(image_jnp)  # (t, v, 64, 2048)
-        
-        pooled_emb_8x8 = pool_tokens_to_size(output_emb, 64)  # (t, v, 64, 2048)
-        pooled_emb_4x4 = pool_tokens_to_size(output_emb, 16)  # (t, v, 16, 2048)
-        pooled_emb_2x2 = pool_tokens_to_size(output_emb, 4)  # (t, v, 4, 2048)
+        if self.gate is not None:
+            # Kept counts vary from batch to batch. Encode in chunks of at most GATE_MAX_BATCH frames,
+            # so SigLIP only ever sees sizes 1..GATE_MAX_BATCH, all compiled by warm_up() at start-up.
+            chunks = [self._encode(images[i:i + GATE_MAX_BATCH]) for i in range(0, t, GATE_MAX_BATCH)]
+            pooled_emb_8x8, pooled_emb_4x4, pooled_emb_2x2 = (
+                jnp.concatenate([c[k] for c in chunks]) if len(chunks) > 1 else chunks[0][k] for k in range(3))
+        else:
+            pooled_emb_8x8, pooled_emb_4x4, pooled_emb_2x2 = self._encode(images)
         
         positions, position_start = self._positions_for_batch(step_idx_list)
         for i, step_idx in enumerate(step_idx_list):
@@ -165,6 +166,30 @@ class MemoryBuffer:
         return info
             
     
+    def _encode(self, images):
+        """(t, v, h, w, 3) uint8 frames -> SigLIP tokens pooled to 8x8, 4x4 and 2x2."""
+        t, v, _, _, _ = images.shape
+        image_jnp = jnp.array(
+            images.astype(np.float32) / 255.0 * 2.0 - 1.0
+        )
+        image_jnp = einops.rearrange(image_jnp, "t v h w c -> (t v) h w c")
+        image_jnp = image_tools.resize_with_pad(image_jnp, 224, 224)
+        image_jnp = einops.rearrange(image_jnp, "(t v) h w c -> t v h w c", t=t, v=v)
+        output_emb = self.vision_enc(image_jnp)  # (t, v, 64, 2048)
+        
+        pooled_emb_8x8 = pool_tokens_to_size(output_emb, 64)  # (t, v, 64, 2048)
+        pooled_emb_4x4 = pool_tokens_to_size(output_emb, 16)  # (t, v, 16, 2048)
+        pooled_emb_2x2 = pool_tokens_to_size(output_emb, 4)  # (t, v, 4, 2048)
+        return pooled_emb_8x8, pooled_emb_4x4, pooled_emb_2x2
+
+    def warm_up(self, height: int = 256, width: int = 256) -> float:
+        """Compile SigLIP for every batch size the gate can send (1..GATE_MAX_BATCH), so no episode
+        waits for a compile. Each new size takes about 5 s once. Returns the seconds spent."""
+        t0 = time.perf_counter()
+        for t in range(1, GATE_MAX_BATCH + 1):
+            jax.block_until_ready(self._encode(np.zeros((t, self.num_views, height, width, 3), np.uint8)))
+        return time.perf_counter() - t0
+
     def get_history_feats(self, step_idx: int, remove_image_pixels: bool = True):
         if remove_image_pixels:
             return {k: v for k, v in self._history_feats[step_idx].items() if k != "image_pixels"}

@@ -9,6 +9,8 @@
 #PBS -o /scratch/users/ntu/hlee052/robomme_policy_learning/runs/evaluation/job.log
 
 # Full run of FrameSamp+Modul: 16 tasks, 50 attempts each.
+# Layer 1 gate: qsub -v GATE=pixel,SAVE_DIR=runs/full_gate_pixel -o runs/full_gate_pixel/job.log scripts/eval_fsm.pbs
+# (GATE=none, the default, is today's FrameSamp+Modul; SAVE_DIR defaults to runs/evaluation.)
 # -r n stops PBS restarting this by itself if a node goes down. Rerun it with
 # qsub after checking what happened; eval.py resumes from progress.json.
 
@@ -21,13 +23,16 @@ export HF_HOME=$SCRATCH/hf
 export PYTHONUNBUFFERED=1
 
 REPO=$SCRATCH/robomme_policy_learning
-SAVE_DIR=runs/evaluation
+SAVE_DIR=${SAVE_DIR:-runs/evaluation}
+export MME_GATE=${GATE:-none}
+export MME_GATE_THRESHOLD=${GATE_THRESHOLD:-8}
 CKPT=runs/ckpts/mme_vla_suite/perceptual-framesamp-modul/79999
 PORT=$((20000 + RANDOM % 10000))
 
 module load git
 cd "$REPO"
-echo "node: $(hostname)  job: $PBS_JOBID  code: $(git rev-parse --short HEAD)  port: $PORT"
+mkdir -p "$SAVE_DIR"
+echo "node: $(hostname)  job: $PBS_JOBID  code: $(git rev-parse --short HEAD)  port: $PORT  gate: $MME_GATE (threshold $MME_GATE_THRESHOLD)  save: $SAVE_DIR"
 nvidia-smi -L
 
 # Node readings every 5 s, to show what was happening if the node goes down
