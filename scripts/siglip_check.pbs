@@ -1,0 +1,35 @@
+#!/bin/bash
+#PBS -N siglip-check
+#PBS -P personal-hlee052
+#PBS -q normal
+#PBS -l select=1:ngpus=1
+#PBS -l walltime=01:00:00
+#PBS -j oe
+#PBS -r n
+#PBS -o /scratch/users/ntu/hlee052/robomme_policy_learning/runs/siglip_check/job.log
+
+# SigLIP token check for the layer 1 gate: SigLIP on every saved front frame, then how much the
+# memory tokens of skipped frames differ from the kept frames standing in for them.
+# Model-free apart from SigLIP; no simulator. Progress: runs/siglip_check/run.log
+
+export SCRATCH=/scratch/users/ntu/$USER
+export PATH="$HOME/.local/bin:$PATH"
+export UV_CACHE_DIR=$SCRATCH/.cache/uv
+export OPENPI_DATA_HOME=$SCRATCH/openpi
+export HF_HOME=$SCRATCH/hf
+export PYTHONUNBUFFERED=1
+export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
+REPO=$SCRATCH/robomme_policy_learning
+OUT=runs/siglip_check
+FRAMES=${FRAMES:-runs/evaluation/perceptual-framesamp-modul/ckpt79999/seed7/frames}
+ONLY=${ONLY:-}
+
+module load git
+cd "$REPO"
+echo "node: $(hostname)  job: $PBS_JOBID  code: $(git rev-parse --short HEAD)  frames: $FRAMES  only: ${ONLY:-all}"
+nvidia-smi -L
+
+uv run scripts/siglip_check.py --frames-dir "$FRAMES" --masks $OUT/gate_masks.npz --out $OUT \
+    ${ONLY:+--only $ONLY} >> $OUT/run.log 2>&1 || { echo "siglip check failed, see $OUT/run.log"; exit 1; }
+echo "siglip check finished"
