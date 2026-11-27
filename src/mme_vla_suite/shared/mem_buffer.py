@@ -1,3 +1,4 @@
+import bisect
 import jax
 import jax.numpy as jnp
 import einops
@@ -12,14 +13,6 @@ from collections import defaultdict
 
 from openpi.shared import image_tools
 from mme_vla_suite.shared.data_utils import *
-
-
-def _bucket(n: int) -> int:
-    """Smallest of 4, 8, 16, then multiples of 16, that holds n frames."""
-    for b in (4, 8, 16):
-        if n <= b:
-            return b
-    return -(-n // 16) * 16
 
 
 def create_dict(indices):
@@ -61,6 +54,8 @@ class MemoryBuffer:
         self._history_feats = {}
         self.gate = gate
         self.force_keep_step = None        # step index the gate must keep (start of execution)
+        self._kept = []                    # kept step indices, in order (gate only)
+        self._states = {}                  # robot state for every step, kept or skipped (gate only)
         assert gate is None or not compute_token_drop_score, "the Layer 1 gate is built for frame sampling only"
         
         
@@ -112,18 +107,18 @@ class MemoryBuffer:
         info = {"frames": int(images.shape[0]), "kept": int(images.shape[0]), "gate_ms": 0.0}
         if self.gate is not None:
             # Layer 1 gate: drop frames that look the same as the last kept frame, before SigLIP.
+            # The robot state of every frame is kept (8 numbers), so memory slots stay exact in time.
+            for s, st in zip(step_idx_list, states):
+                self._states[s] = st
             force = np.array([s == self.force_keep_step for s in step_idx_list])
             gate_ms_before = self.gate.stats["gate_ms"]
             keep = self.gate(images[:, 0], force)
             info.update(kept=int(keep.sum()), gate_ms=self.gate.stats["gate_ms"] - gate_ms_before)
             images, states = images[keep], states[keep]
             step_idx_list = [s for s, k in zip(step_idx_list, keep) if k]
+            self._kept.extend(step_idx_list)
             if not step_idx_list:
                 return info
-            # Pad to a few fixed batch sizes so SigLIP isn't recompiled for every kept count.
-            pad = _bucket(len(images)) - len(images)
-            if pad:
-                images = np.concatenate([images, np.zeros((pad, *images.shape[1:]), images.dtype)])
         
         t, v, _, _, _ = images.shape
         assert v == self.num_views
@@ -220,7 +215,11 @@ class MemoryBuffer:
         self.scored_token_heap.clear()
         self.token_drop_last_frame = -1
         self._history_feats.clear()
-        
+        self._kept.clear()
+        self._states.clear()
+        if self.gate is not None:
+            self.gate.reset()
+
         
     def get_token_dropping_indices(self):
         selected_tokens_heap = deepcopy(self.scored_token_heap)
@@ -327,12 +326,8 @@ class MemoryBuffer:
     
     def get_frame_sampling_indices(self, step_idx, token_budget, token_per_image):
         max_size = token_budget // (token_per_image * self.num_views)
-        if self.gate is None:
-            return even_sampling_indices(step_idx, max_size)
-        # With the gate, only kept frames are stored: pick evenly from the kept ones, keeping
-        # each frame's real time index (so its position embedding stays correct).
-        keys = sorted(k for k in self._history_feats if k <= step_idx)
-        return [keys[i] for i in even_sampling_indices(len(keys) - 1, max_size)]
+        # Evenly in time, with or without the gate (the model was trained on evenly spaced frames).
+        return even_sampling_indices(step_idx, max_size)
     
     
     def _prepare_frame_sampling(self, history_feats, indices_to_load, token_budget, token_per_image):
@@ -390,7 +385,24 @@ class MemoryBuffer:
         )
         
     def default_history_feats_gather_fn(self, indices_to_load, *args, **kwargs):
-        return {idx: self._history_feats[idx] for idx in indices_to_load}
+        if self.gate is None:
+            return {idx: self._history_feats[idx] for idx in indices_to_load}
+        # Layer 1 gate: a skipped step uses the image tokens of the last kept frame (its stand-in),
+        # with its own time position and robot state, so memory stays evenly spaced in time.
+        out = {}
+        for idx in indices_to_load:
+            if idx in self._history_feats:
+                out[idx] = self._history_feats[idx]
+                continue
+            rep = self._kept[bisect.bisect_right(self._kept, idx) - 1]
+            feats = dict(self._history_feats[rep])
+            positions, start = self._positions_for_batch([idx])
+            a = idx * self.num_views - start
+            for size in ("8x8", "4x4", "2x2"):
+                feats[f"pos_emb_{size}"] = positions[size][a:a + self.num_views]
+            feats["state_emb"] = self._states[idx]
+            out[idx] = feats
+        return out
 
 
 class MemoryBufferRecurrent(MemoryBuffer):
