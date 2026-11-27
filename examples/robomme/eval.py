@@ -235,6 +235,8 @@ class EpisodeEvaluator:
                 add_buffer_server_ms=resp.get("add_buffer_time_ms"),
                 add_buffer_frames=len(state.image_buffer),
                 buffer_frames=self.run_log.buffer_frames,
+                add_buffer_kept=resp.get("add_buffer_info", {}).get("kept"),
+                add_buffer_gate_ms=resp.get("add_buffer_info", {}).get("gate_ms"),
             )
 
         element = {

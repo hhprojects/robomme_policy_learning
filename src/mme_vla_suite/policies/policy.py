@@ -1,4 +1,6 @@
 from collections.abc import Sequence
+import logging
+import os
 import time
 from typing import Any, TypeAlias
 
@@ -13,6 +15,7 @@ from openpi.shared import nnx_utils
 
 from mme_vla_suite.models.integration.history_observation import HistAugObservation
 from mme_vla_suite.models.integration.history_pi0 import HistoryPi0
+from mme_vla_suite.shared.frame_gate import make_gate
 from mme_vla_suite.shared.mem_buffer import MemoryBuffer, MemoryBufferRecurrent
 
 class MME_VLA_Policy:
@@ -42,6 +45,11 @@ class MME_VLA_Policy:
         self.config = model.history_config
         self.mem_buffer = None
         
+        # Layer 1 gate, set per run from the environment: MME_GATE=none|pixel|codec, MME_GATE_THRESHOLD=8.
+        self.gate_kind = os.environ.get("MME_GATE", "none")
+        self.gate_threshold = float(os.environ.get("MME_GATE_THRESHOLD", "8"))
+        logging.info(f"Layer 1 gate: {self.gate_kind} (threshold {self.gate_threshold})")
+
         self.state_norm_stats = norm_stats['state']
         self.use_quantiles = use_quantiles
         
@@ -71,6 +79,7 @@ class MME_VLA_Policy:
                 compute_token_drop_score = self.config.perceptual_memory.type == "token_dropping",
                 token_drop_stride=self.config.streaming_obs_horizon // 2,
                 prepare_buffer=True, vision_enc_fn=self._vision_encode,
+                gate=make_gate(self.gate_kind, self.gate_threshold),   # a fresh gate for each episode
             )
 
     @override
@@ -110,17 +119,20 @@ class MME_VLA_Policy:
         self._rng = jax.random.key(self._seed)
             
     
-    def add_buffer(self, obs: dict) -> None:
+    def add_buffer(self, obs: dict) -> dict | None:
         if self.mem_buffer is None:
-            return
+            return None
         images = obs["images"]
         states = obs["state"]
         if obs.get("exec_start_idx", 0) > 0: # has video
             self.exec_start_idx = obs["exec_start_idx"]
         
         step_idx_list = list(range(self.step_idx+1, self.step_idx + len(images) + 1))
-        self.mem_buffer.add_buffer(images, states, step_idx_list)
+        if self.exec_start_idx > 0:
+            self.mem_buffer.force_keep_step = self.exec_start_idx   # the gate always keeps the start of execution
+        info = self.mem_buffer.add_buffer(images, states, step_idx_list)
         self.step_idx += len(images)
+        return info
 
     def _normalize_state(self, state):
         if self.use_quantiles:

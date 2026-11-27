@@ -9,6 +9,8 @@
 
 # Short real run of FrameSamp+Modul on one task, stopped after 40 minutes.
 # It saves to runs/test_run, so it never touches the full run's results.
+# Layer 1 gate: qsub -v GATE=codec,GATE_THRESHOLD=8,SAVE_DIR=runs/test_gate_codec -o <SAVE_DIR>/job.log scripts/test_fsm.pbs
+# (GATE=none, the default, is today's FrameSamp+Modul.)
 
 export SCRATCH=/scratch/users/ntu/$USER
 export PATH="$HOME/.local/bin:$PATH"
@@ -19,13 +21,16 @@ export HF_HOME=$SCRATCH/hf
 export PYTHONUNBUFFERED=1
 
 REPO=$SCRATCH/robomme_policy_learning
-SAVE_DIR=runs/test_run
+SAVE_DIR=${SAVE_DIR:-runs/test_run}
+export MME_GATE=${GATE:-none}
+export MME_GATE_THRESHOLD=${GATE_THRESHOLD:-8}
 CKPT=runs/ckpts/mme_vla_suite/perceptual-framesamp-modul/79999
 PORT=$((20000 + RANDOM % 10000))
 
 module load git
 cd "$REPO"
-echo "node: $(hostname)  job: $PBS_JOBID  code: $(git rev-parse --short HEAD)  port: $PORT"
+mkdir -p "$SAVE_DIR"
+echo "node: $(hostname)  job: $PBS_JOBID  code: $(git rev-parse --short HEAD)  port: $PORT  gate: $MME_GATE (threshold $MME_GATE_THRESHOLD)  save: $SAVE_DIR"
 nvidia-smi -L
 
 CUDA_VISIBLE_DEVICES=0 uv run scripts/serve_policy.py --seed=7 --port=$PORT policy:checkpoint \

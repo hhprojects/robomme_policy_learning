@@ -64,10 +64,10 @@ class WebsocketPolicyServer:
                         {"reset_finished": True, "reset_time_ms": tend * 1000}))
                 elif obs.get("add_buffer", False):
                     tstart = time.monotonic()
-                    self._policy.add_buffer(obs)
+                    info = self._policy.add_buffer(obs) or {}
                     tend = time.monotonic() - tstart
                     await websocket.send(packer.pack(
-                        {"add_buffer_finished": True, "add_buffer_time_ms": tend * 1000}))
+                        {"add_buffer_finished": True, "add_buffer_time_ms": tend * 1000, "add_buffer_info": info}))
                 else:
                     outputs = self._policy.infer(obs)
                     await websocket.send(packer.pack(outputs))

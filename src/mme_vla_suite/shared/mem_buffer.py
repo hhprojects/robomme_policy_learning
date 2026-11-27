@@ -14,6 +14,14 @@ from openpi.shared import image_tools
 from mme_vla_suite.shared.data_utils import *
 
 
+def _bucket(n: int) -> int:
+    """Smallest of 4, 8, 16, then multiples of 16, that holds n frames."""
+    for b in (4, 8, 16):
+        if n <= b:
+            return b
+    return -(-n // 16) * 16
+
+
 def create_dict(indices):
     result = defaultdict(lambda: defaultdict(list)) # {step_idx: {view_idx: [patch_idx]}}
     for step_idx, view_idx, patch_idx in indices:
@@ -36,6 +44,7 @@ class MemoryBuffer:
         prepare_buffer: bool = False,      # set true during online evaluation, set false during offline training
         pool_type: str = "mean",           # pooling type for the image tokens, mean or max
         vision_enc_fn: Callable | None = None,   # vision encoding function
+        gate=None,                         # Layer 1 gate (frame_gate.PixelGate / CodecGate); None = keep every frame
     ):
         self.num_views = num_views
         self.img_emb_dim = img_emb_dim        
@@ -50,6 +59,9 @@ class MemoryBuffer:
         self.compute_token_drop_score = compute_token_drop_score
         
         self._history_feats = {}
+        self.gate = gate
+        self.force_keep_step = None        # step index the gate must keep (start of execution)
+        assert gate is None or not compute_token_drop_score, "the Layer 1 gate is built for frame sampling only"
         
         
         if prepare_buffer:
@@ -97,6 +109,22 @@ class MemoryBuffer:
     ):
         assert self.vision_enc is not None, "encode is not initialized"
         
+        info = {"frames": int(images.shape[0]), "kept": int(images.shape[0]), "gate_ms": 0.0}
+        if self.gate is not None:
+            # Layer 1 gate: drop frames that look the same as the last kept frame, before SigLIP.
+            force = np.array([s == self.force_keep_step for s in step_idx_list])
+            gate_ms_before = self.gate.stats["gate_ms"]
+            keep = self.gate(images[:, 0], force)
+            info.update(kept=int(keep.sum()), gate_ms=self.gate.stats["gate_ms"] - gate_ms_before)
+            images, states = images[keep], states[keep]
+            step_idx_list = [s for s, k in zip(step_idx_list, keep) if k]
+            if not step_idx_list:
+                return info
+            # Pad to a few fixed batch sizes so SigLIP isn't recompiled for every kept count.
+            pad = _bucket(len(images)) - len(images)
+            if pad:
+                images = np.concatenate([images, np.zeros((pad, *images.shape[1:]), images.dtype)])
+        
         t, v, _, _, _ = images.shape
         assert v == self.num_views
         
@@ -139,6 +167,7 @@ class MemoryBuffer:
             
             if self.compute_token_drop_score:
                 self._process_token_drop_score(step_idx)    
+        return info
             
     
     def get_history_feats(self, step_idx: int, remove_image_pixels: bool = True):
@@ -298,7 +327,12 @@ class MemoryBuffer:
     
     def get_frame_sampling_indices(self, step_idx, token_budget, token_per_image):
         max_size = token_budget // (token_per_image * self.num_views)
-        return even_sampling_indices(step_idx, max_size)
+        if self.gate is None:
+            return even_sampling_indices(step_idx, max_size)
+        # With the gate, only kept frames are stored: pick evenly from the kept ones, keeping
+        # each frame's real time index (so its position embedding stays correct).
+        keys = sorted(k for k in self._history_feats if k <= step_idx)
+        return [keys[i] for i in even_sampling_indices(len(keys) - 1, max_size)]
     
     
     def _prepare_frame_sampling(self, history_feats, indices_to_load, token_budget, token_per_image):
