@@ -11,6 +11,11 @@
 # Full run of FrameSamp+Modul: 16 tasks, 50 attempts each.
 # Layer 1 gate: qsub -v GATE=pixel,SAVE_DIR=runs/full_gate_pixel -o runs/full_gate_pixel/job.log scripts/eval_fsm.pbs
 # (GATE=none, the default, is today's FrameSamp+Modul; SAVE_DIR defaults to runs/evaluation.)
+# Layer 2 robot tests (memory rule, see src/mme_vla_suite/shared/memory_select.py):
+#   tolerance: qsub -v MEMORY=nudge,NUDGE=4,TASKS=PickXtimes,SAVE_DIR=runs/l2_nudge4 -o runs/l2_nudge4/job.log scripts/eval_fsm.pbs
+#   direct:    qsub -v MEMORY=grips,TASKS=VideoRepick,SAVE_DIR=runs/l2_grips_VideoRepick -o runs/l2_grips_VideoRepick/job.log scripts/eval_fsm.pbs
+# (MEMORY=even, the default, is today's even spacing; TASKS empty = all 16 tasks. Separate several
+#  tasks with + since qsub -v splits on commas: TASKS=VideoRepick+BinFill+PickHighlight.)
 # -r n stops PBS restarting this by itself if a node goes down. Rerun it with
 # qsub after checking what happened; eval.py resumes from progress.json.
 
@@ -26,13 +31,18 @@ REPO=$SCRATCH/robomme_policy_learning
 SAVE_DIR=${SAVE_DIR:-runs/evaluation}
 export MME_GATE=${GATE:-none}
 export MME_GATE_THRESHOLD=${GATE_THRESHOLD:-8}
+export MME_MEMORY=${MEMORY:-even}
+export MME_NUDGE=${NUDGE:-0}
+TASKS=${TASKS:-}
+TASK_ARGS=()
+[ -n "$TASKS" ] && TASK_ARGS=(--args.only_tasks="${TASKS//+/,}")
 CKPT=runs/ckpts/mme_vla_suite/perceptual-framesamp-modul/79999
 PORT=$((20000 + RANDOM % 10000))
 
 module load git
 cd "$REPO"
 mkdir -p "$SAVE_DIR"
-echo "node: $(hostname)  job: $PBS_JOBID  code: $(git rev-parse --short HEAD)  port: $PORT  gate: $MME_GATE (threshold $MME_GATE_THRESHOLD)  save: $SAVE_DIR"
+echo "node: $(hostname)  job: $PBS_JOBID  code: $(git rev-parse --short HEAD)  port: $PORT  gate: $MME_GATE (threshold $MME_GATE_THRESHOLD)  memory: $MME_MEMORY (nudge $MME_NUDGE)  tasks: ${TASKS:-all}  save: $SAVE_DIR"
 nvidia-smi -L
 
 # Node readings every 5 s, to show what was happening if the node goes down
@@ -66,7 +76,7 @@ CUDA_VISIBLE_DEVICES=1 VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia_icd.json \
     python -u examples/robomme/eval.py \
     --args.host=127.0.0.1 --args.port=$PORT --args.model_seed=7 \
     --args.policy_name=perceptual-framesamp-modul --args.model_ckpt_id=79999 \
-    --args.save_dir=$SAVE_DIR >> $SAVE_DIR/eval.log 2>&1
+    "${TASK_ARGS[@]}" --args.save_dir=$SAVE_DIR >> $SAVE_DIR/eval.log 2>&1
 echo "eval exit code: $?"
 
 kill $SERVER_PID $RECORDER_PID

@@ -49,6 +49,11 @@ class MME_VLA_Policy:
         self.gate_kind = os.environ.get("MME_GATE", "none")
         self.gate_threshold = float(os.environ.get("MME_GATE_THRESHOLD", "8"))
         logging.info(f"Layer 1 gate: {self.gate_kind} (threshold {self.gate_threshold})")
+        # Layer 2 robot tests: MME_MEMORY=even|nudge|grips, MME_NUDGE=k frames (see memory_select.py).
+        self.memory_rule = os.environ.get("MME_MEMORY", "even")
+        self.memory_nudge = int(os.environ.get("MME_NUDGE", "0"))
+        self._episodes = 0                 # a different nudge seed for each episode
+        logging.info(f"Layer 2 memory rule: {self.memory_rule} (nudge +-{self.memory_nudge})")
 
         self.state_norm_stats = norm_stats['state']
         self.use_quantiles = use_quantiles
@@ -83,6 +88,7 @@ class MME_VLA_Policy:
                 token_drop_stride=self.config.streaming_obs_horizon // 2,
                 prepare_buffer=True, vision_enc_fn=self._vision_encode,
                 gate=make_gate(self.gate_kind, self.gate_threshold),   # a fresh gate for each episode
+                select=self.memory_rule, nudge=self.memory_nudge, select_seed=self._seed * 100003 + self._episodes,
             )
 
     @override
@@ -110,12 +116,15 @@ class MME_VLA_Policy:
         outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)      
         outputs = self._output_transform(outputs)
         outputs["infer_time_ms"] = model_time * 1000
+        if isinstance(self.mem_buffer, MemoryBuffer) and self.mem_buffer.select != "even":
+            outputs["memory_info"] = dict(self.mem_buffer.last_select_info)
         
         return outputs
     
     @override
     def reset(self) -> None:
         del self.mem_buffer
+        self._episodes += 1
         self._prepare_mem_buffer()
         self.step_idx = -1  
         self.exec_start_idx = 0

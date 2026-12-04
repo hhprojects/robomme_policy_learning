@@ -14,6 +14,7 @@ from collections import defaultdict
 
 from openpi.shared import image_tools
 from mme_vla_suite.shared.data_utils import *
+from mme_vla_suite.shared.memory_select import GRIPPER, grip_indices, nudge_indices
 
 
 GATE_MAX_BATCH = 16   # largest SigLIP batch when the Layer 1 gate is on (one request's 16 frames)
@@ -42,6 +43,9 @@ class MemoryBuffer:
         pool_type: str = "mean",           # pooling type for the image tokens, mean or max
         vision_enc_fn: Callable | None = None,   # vision encoding function
         gate=None,                         # Layer 1 gate (frame_gate.PixelGate / CodecGate); None = keep every frame
+        select: str = "even",              # Layer 2 tests: even (today) | nudge | grips, see memory_select.py
+        nudge: int = 0,                    # for select="nudge": move each memory frame by up to +-nudge frames
+        select_seed: int = 0,              # for select="nudge": random seed (same nudges for the same episode order)
     ):
         self.num_views = num_views
         self.img_emb_dim = img_emb_dim        
@@ -61,6 +65,12 @@ class MemoryBuffer:
         self._kept = []                    # kept step indices, in order (gate only)
         self._states = {}                  # robot state for every step, kept or skipped (gate only)
         assert gate is None or not compute_token_drop_score, "the Layer 1 gate is built for frame sampling only"
+        assert select in ("even", "nudge", "grips"), f"unknown memory rule {select}"
+        self.select = select
+        self.nudge = nudge
+        self._rng = np.random.default_rng(select_seed)
+        self._gripper = {}                 # gripper width for every step (Layer 2 tests)
+        self.last_select_info = {}         # what the last memory pick did (Layer 2 tests)
         
         
         if prepare_buffer:
@@ -109,6 +119,8 @@ class MemoryBuffer:
         assert self.vision_enc is not None, "encode is not initialized"
         
         info = {"frames": int(images.shape[0]), "kept": int(images.shape[0]), "gate_ms": 0.0}
+        for s, st in zip(step_idx_list, states):
+            self._gripper[s] = float(st[GRIPPER])
         if self.gate is not None:
             # Layer 1 gate: drop frames that look the same as the last kept frame, before SigLIP.
             # The robot state of every frame is kept (8 numbers), so memory slots stay exact in time.
@@ -242,6 +254,7 @@ class MemoryBuffer:
         self._history_feats.clear()
         self._kept.clear()
         self._states.clear()
+        self._gripper.clear()
         if self.gate is not None:
             self.gate.reset()
 
@@ -352,6 +365,16 @@ class MemoryBuffer:
     def get_frame_sampling_indices(self, step_idx, token_budget, token_per_image):
         max_size = token_budget // (token_per_image * self.num_views)
         # Evenly in time, with or without the gate (the model was trained on evenly spaced frames).
+        # The Layer 2 tests swap in another rule (select="nudge" or "grips"); "even" is unchanged.
+        if self.select == "nudge":
+            idx = nudge_indices(step_idx, max_size, self.nudge, self._rng)
+            even = even_sampling_indices(step_idx, max_size)
+            self.last_select_info = {"moved": int(sum(a != b for a, b in zip(idx, even)))}
+            return idx
+        if self.select == "grips":
+            idx, placed = grip_indices(step_idx, max_size, np.array([self._gripper[s] for s in range(step_idx + 1)]))
+            self.last_select_info = {"grip_frames": placed}
+            return idx
         return even_sampling_indices(step_idx, max_size)
     
     

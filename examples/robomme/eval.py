@@ -256,6 +256,8 @@ class EpisodeEvaluator:
             infer_round_trip_ms=ms_since(infer_start),
             infer_server_ms=resp.get("infer_time_ms"),
         )
+        if "memory_info" in resp:           # Layer 2 tests: what the memory rule did at this request
+            request_log.update(memory_info=resp["memory_info"])
         self.run_log.requests.append(request_log)
 
         action_chunk = resp["actions"]
