@@ -138,8 +138,9 @@ class CodecGate(_Gate):
     def _signals(self, frame) -> np.ndarray:
         cur = frame.to_ndarray(format="gray").astype(np.float32)
         h, w = cur.shape
+        motion = np.zeros((h // BLOCK, w // BLOCK), np.float32)
         if self._prev is None or int(frame.pict_type) == 1:   # first or I-frame: no prediction
-            out = block_mean(np.abs(cur - self._prev)) if self._prev is not None else np.zeros((h // BLOCK, w // BLOCK), np.float32)
+            residual = block_mean(np.abs(cur - self._prev)) if self._prev is not None else np.zeros_like(motion)
         else:
             side = frame.side_data.get("MOTION_VECTORS")
             mvs = side.to_ndarray() if side is not None else None
@@ -147,9 +148,11 @@ class CodecGate(_Gate):
             pred = predict_moving(self._prev, dx4, dy4, cov4)
             c = BLOCK // _G   # 4-pixel cells per block side
             motion = np.hypot(dx4, dy4).reshape(h // BLOCK, c, w // BLOCK, c).mean(axis=(1, 3))
-            out = block_mean(np.abs(cur - pred)) + motion
+            residual = block_mean(np.abs(cur - pred))
         self._prev = cur
-        return out.astype(np.float32)
+        # The two parts in their own units (grey levels, pixels), for Layer 2's ranked score.
+        self.last_parts = (float(residual.max()), float(motion.max()))
+        return (residual + motion).astype(np.float32)   # Layer 1 adds them as they are
 
     def _step(self, frame: np.ndarray, force: bool) -> bool:
         c = self.change(frame)
@@ -234,6 +237,26 @@ def predict(prev: np.ndarray, dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
     sy = np.clip(np.rint(yy + dy).astype(np.int64), 0, h - 1)
     sx = np.clip(np.rint(xx + dx).astype(np.int64), 0, w - 1)
     return prev[sy, sx]
+
+
+class ChangeMeter:
+    """Layer 2: how much each frame changed vs the previous one, as two codec signals.
+    Runs its own H.264 encoder + decoder (the same settings as the codec gate), on every frame,
+    whether or not a gate is on. Returns (residual, motion): the largest 16x16 block's residual
+    after motion compensation (grey levels) and its mean motion length (pixels)."""
+
+    def __init__(self):
+        self._codec = CodecGate(threshold=0.0)
+
+    def reset(self) -> None:
+        self._codec.reset()
+
+    def __call__(self, frames: np.ndarray) -> list[tuple[float, float]]:
+        out = []
+        for f in frames:
+            self._codec.change(f)
+            out.append(self._codec.last_parts)
+        return out
 
 
 def make_gate(kind: str | None, threshold: float = 8.0):

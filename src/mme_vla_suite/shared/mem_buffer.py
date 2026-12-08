@@ -15,6 +15,7 @@ from collections import defaultdict
 from openpi.shared import image_tools
 from mme_vla_suite.shared.data_utils import *
 from mme_vla_suite.shared.memory_select import GRIPPER, grip_indices, nudge_indices
+from mme_vla_suite.shared import layer2_select
 
 
 GATE_MAX_BATCH = 16   # largest SigLIP batch when the Layer 1 gate is on (one request's 16 frames)
@@ -43,9 +44,11 @@ class MemoryBuffer:
         pool_type: str = "mean",           # pooling type for the image tokens, mean or max
         vision_enc_fn: Callable | None = None,   # vision encoding function
         gate=None,                         # Layer 1 gate (frame_gate.PixelGate / CodecGate); None = keep every frame
-        select: str = "even",              # Layer 2 tests: even (today) | nudge | grips, see memory_select.py
+        select: str = "even",              # even (today) | nudge | grips (memory_select.py) | l2a | l2b (layer2_select.py)
         nudge: int = 0,                    # for select="nudge": move each memory frame by up to +-nudge frames
         select_seed: int = 0,              # for select="nudge": random seed (same nudges for the same episode order)
+        l2_floor: float = layer2_select.FLOOR,   # Layer 2 score floor (l2a / l2b)
+        l2_window: int = layer2_select.WINDOW,   # Layer 2 version A: +-frames each memory frame may move
     ):
         self.num_views = num_views
         self.img_emb_dim = img_emb_dim        
@@ -65,11 +68,17 @@ class MemoryBuffer:
         self._kept = []                    # kept step indices, in order (gate only)
         self._states = {}                  # robot state for every step, kept or skipped (gate only)
         assert gate is None or not compute_token_drop_score, "the Layer 1 gate is built for frame sampling only"
-        assert select in ("even", "nudge", "grips"), f"unknown memory rule {select}"
+        assert select in ("even", "nudge", "grips", "l2a", "l2b"), f"unknown memory rule {select}"
         self.select = select
         self.nudge = nudge
         self._rng = np.random.default_rng(select_seed)
         self._gripper = {}                 # gripper width for every step (Layer 2 tests)
+        self.l2_floor, self.l2_window = l2_floor, l2_window
+        self._change = {}                  # Layer 2: (codec residual, motion) for every step
+        self._meter = None
+        if select in ("l2a", "l2b"):
+            from mme_vla_suite.shared.frame_gate import ChangeMeter
+            self._meter = ChangeMeter()
         self.last_select_info = {}         # what the last memory pick did (Layer 2 tests)
         
         
@@ -121,6 +130,12 @@ class MemoryBuffer:
         info = {"frames": int(images.shape[0]), "kept": int(images.shape[0]), "gate_ms": 0.0}
         for s, st in zip(step_idx_list, states):
             self._gripper[s] = float(st[GRIPPER])
+        if self._meter is not None:
+            # Layer 2: codec change of every frame (main camera), before the gate drops any.
+            t0 = time.perf_counter()
+            for s, parts in zip(step_idx_list, self._meter(images[:, 0])):
+                self._change[s] = parts
+            info["change_ms"] = (time.perf_counter() - t0) * 1000
         if self.gate is not None:
             # Layer 1 gate: drop frames that look the same as the last kept frame, before SigLIP.
             # The robot state of every frame is kept (8 numbers), so memory slots stay exact in time.
@@ -255,6 +270,9 @@ class MemoryBuffer:
         self._kept.clear()
         self._states.clear()
         self._gripper.clear()
+        self._change.clear()
+        if self._meter is not None:
+            self._meter.reset()
         if self.gate is not None:
             self.gate.reset()
 
@@ -370,6 +388,13 @@ class MemoryBuffer:
             idx = nudge_indices(step_idx, max_size, self.nudge, self._rng)
             even = even_sampling_indices(step_idx, max_size)
             self.last_select_info = {"moved": int(sum(a != b for a, b in zip(idx, even)))}
+            return idx
+        if self.select in ("l2a", "l2b"):
+            steps = range(step_idx + 1)
+            idx, self.last_select_info = layer2_select.select(
+                self.select, step_idx, max_size,
+                [self._change[s][0] for s in steps], [self._change[s][1] for s in steps],
+                [self._gripper[s] for s in steps], self.l2_floor, self.l2_window)
             return idx
         if self.select == "grips":
             idx, placed = grip_indices(step_idx, max_size, np.array([self._gripper[s] for s in range(step_idx + 1)]))

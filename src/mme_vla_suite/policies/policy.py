@@ -49,11 +49,15 @@ class MME_VLA_Policy:
         self.gate_kind = os.environ.get("MME_GATE", "none")
         self.gate_threshold = float(os.environ.get("MME_GATE_THRESHOLD", "8"))
         logging.info(f"Layer 1 gate: {self.gate_kind} (threshold {self.gate_threshold})")
-        # Layer 2 robot tests: MME_MEMORY=even|nudge|grips, MME_NUDGE=k frames (see memory_select.py).
+        # Layer 2: MME_MEMORY=even|nudge|grips|l2a|l2b, MME_NUDGE=k frames (memory_select.py),
+        # MME_L2_FLOOR / MME_L2_WINDOW for l2a and l2b (layer2_select.py).
         self.memory_rule = os.environ.get("MME_MEMORY", "even")
         self.memory_nudge = int(os.environ.get("MME_NUDGE", "0"))
         self._episodes = 0                 # a different nudge seed for each episode
-        logging.info(f"Layer 2 memory rule: {self.memory_rule} (nudge +-{self.memory_nudge})")
+        self.l2_floor = float(os.environ.get("MME_L2_FLOOR", "0.5"))
+        self.l2_window = int(os.environ.get("MME_L2_WINDOW", "4"))
+        logging.info(f"Layer 2 memory rule: {self.memory_rule} (nudge +-{self.memory_nudge}, "
+                     f"floor {self.l2_floor}, window +-{self.l2_window})")
 
         self.state_norm_stats = norm_stats['state']
         self.use_quantiles = use_quantiles
@@ -89,6 +93,7 @@ class MME_VLA_Policy:
                 prepare_buffer=True, vision_enc_fn=self._vision_encode,
                 gate=make_gate(self.gate_kind, self.gate_threshold),   # a fresh gate for each episode
                 select=self.memory_rule, nudge=self.memory_nudge, select_seed=self._seed * 100003 + self._episodes,
+                l2_floor=self.l2_floor, l2_window=self.l2_window,
             )
 
     @override
