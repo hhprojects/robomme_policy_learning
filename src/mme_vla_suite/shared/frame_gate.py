@@ -7,6 +7,7 @@ changed by more than the threshold; otherwise it is skipped and never encoded or
   PixelGate  largest block's mean |grey difference| from the last kept frame.
   CodecGate  runs a live H.264 encoder + decoder over the frames and adds up each block's
              codec change (residual after motion + motion length) since the last kept frame.
+  CodecNormGate  the same, with residual and motion each divided by its typical size first.
 
 Both keep the first frame of an episode, and any frame passed in `force_keep`. Call reset()
 when a new episode starts. Only numpy and PyAV are needed (no model), so the gate can be
@@ -151,6 +152,7 @@ class CodecGate(_Gate):
             residual = block_mean(np.abs(cur - pred))
         self._prev = cur
         # The two parts in their own units (grey levels, pixels), for Layer 2's ranked score.
+        self.last_blocks = (residual, motion)
         self.last_parts = (float(residual.max()), float(motion.max()))
         return (residual + motion).astype(np.float32)   # Layer 1 adds them as they are
 
@@ -239,6 +241,22 @@ def predict(prev: np.ndarray, dx: np.ndarray, dy: np.ndarray) -> np.ndarray:
     return prev[sy, sx]
 
 
+class CodecNormGate(CodecGate):
+    """Codec gate with the two signals on one scale. Today's CodecGate adds residual (grey levels)
+    and motion (pixels) as they are, so residual makes up ~73% of the sum. Here each is divided by
+    its typical size first: the median largest block per frame on the 48 saved baseline attempts.
+    Threshold 1.26 keeps the same share of frames as CodecGate at 8 (67.7% on those attempts)."""
+
+    name = "codecn"
+    RESIDUAL_SCALE = 7.59   # grey levels
+    MOTION_SCALE = 3.82     # pixels
+
+    def change(self, frame: np.ndarray) -> np.ndarray:
+        super().change(frame)
+        residual, motion = self.last_blocks
+        return (residual / self.RESIDUAL_SCALE + motion / self.MOTION_SCALE).astype(np.float32)
+
+
 class ChangeMeter:
     """Layer 2: how much each frame changed vs the previous one, as two codec signals.
     Runs its own H.264 encoder + decoder (the same settings as the codec gate), on every frame,
@@ -267,4 +285,6 @@ def make_gate(kind: str | None, threshold: float = 8.0):
         return PixelGate(threshold)
     if kind == "codec":
         return CodecGate(threshold)
-    raise ValueError(f"unknown gate {kind!r}; use none, pixel or codec")
+    if kind == "codecn":
+        return CodecNormGate(threshold)
+    raise ValueError(f"unknown gate {kind!r}; use none, pixel, codec or codecn")
